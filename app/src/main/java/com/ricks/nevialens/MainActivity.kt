@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -17,32 +18,45 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.graphics.Shader
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
-import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -72,12 +86,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * NEVIALENS v1.0.1 — kamera Android an kreyòl.
+ * NEVIALENS v1.0.2 — kamera Android an kreyòl.
  *
  * Sa app la fè san entènèt: foto, videyo, zoom, mòd pòtre (moun nan klè,
  * fon an flou ak reglaj entansite), netwaye foto. Entènèt sèvi sèlman
@@ -87,7 +103,8 @@ import kotlin.math.roundToInt
  * de kamera telefòn nan. App la mande pi gwo kalite telefòn nan bay epi
  * li montre rezolisyon reyèl foto a apre chak kaptir.
  */
-class MainActivity : ComponentActivity() {
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
+class MainActivity : ComponentActivity(), SensorEventListener {
 
     private enum class Mode { PHOTO, VIDEO, PORTRAIT }
 
@@ -101,6 +118,40 @@ class MainActivity : ComponentActivity() {
     private lateinit var blurLabel: TextView
     private lateinit var blurSlider: SeekBar
     private lateinit var modeButtons: Map<Mode, Button>
+    private lateinit var overlayView: CameraOverlayView
+    private lateinit var countdownText: TextView
+    private lateinit var controlPanel: LinearLayout
+    private lateinit var panelTitle: TextView
+    private lateinit var panelOptions: LinearLayout
+    private lateinit var flashButton: Button
+    private lateinit var aspectButton: Button
+    private lateinit var timerButton: Button
+    private lateinit var histogramButton: Button
+    private lateinit var gridButton: Button
+    private lateinit var wbButton: Button
+    private lateinit var focusButton: Button
+    private lateinit var meterButton: Button
+    private lateinit var autoButton: Button
+    private lateinit var isoButton: Button
+    private lateinit var videoButton: Button
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var sensorManager: SensorManager? = null
+    private var aspectIndex = 0 // 0=Full, 1=4:3, 2=16:9, 3=1:1
+    private var timerSeconds = 0
+    private var gridOn = false
+    private var histogramOn = false
+    private var wbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+    private var wbLabel = "Auto"
+    private var focusTapEnabled = true
+    private var meterMode = 0 // 0=Auto AF+AE, 1=Spot AE, 2=Center
+    private var isoManual = false
+    private var isoValue = 800
+    private var isoMin = 100
+    private var isoMax = 3200
+    private var exposureIndex = 0
+    private var exposureMin = 0
+    private var exposureMax = 0
+    private var countdownRunning = false
 
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
@@ -129,6 +180,39 @@ class MainActivity : ComponentActivity() {
             )
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        sensorManager = getSystemService(SENSOR_SERVICE) as? SensorManager
+        sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.also {
+            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+        }
+    }
+
+    override fun onPause() {
+        sensorManager?.unregisterListener(this)
+        super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (recording == null) {
+            buildUi()
+            if (hasCameraPermission()) bindCamera()
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
+        if (::overlayView.isInitialized && histogramOn) {
+            val x = event.values.getOrElse(0) { 0f }
+            val y = event.values.getOrElse(1) { 0f }
+            overlayView.rollDegrees = Math.toDegrees(atan2(x.toDouble(), y.toDouble())).toFloat()
+            overlayView.invalidate()
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -167,26 +251,298 @@ class MainActivity : ComponentActivity() {
     private fun darkButton(text: String): Button = Button(this).apply {
         this.text = text
         setTextColor(Color.WHITE)
-        setBackgroundColor(Color.argb(140, 20, 20, 30))
+        setBackgroundColor(Color.TRANSPARENT)
         textSize = 13f
-        setPadding(dp(8), dp(4), dp(8), dp(4))
+        isAllCaps = false
+        setPadding(dp(6), dp(4), dp(6), dp(4))
+    }
+
+    private fun iconButton(text: String, description: String): Button =
+        darkButton(text).apply {
+            textSize = 19f
+            contentDescription = description
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+        }
+
+    private fun proLabel(text: String): Button = darkButton(text).apply {
+        textSize = 12f
+        gravity = Gravity.CENTER
+        minHeight = dp(46)
+        minimumHeight = dp(46)
+    }
+
+    private fun railLayout(landscape: Boolean): LinearLayout = LinearLayout(this).apply {
+        orientation = if (landscape) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        setBackgroundColor(Color.BLACK)
+        setPadding(dp(4), dp(4), dp(4), dp(4))
+    }
+
+    private fun addRailButton(parent: LinearLayout, button: Button, landscape: Boolean) {
+        val params = if (landscape) {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        } else {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        parent.addView(button, params)
+    }
+
+    private fun buildLeftRail(landscape: Boolean): LinearLayout {
+        val rail = railLayout(landscape)
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.logo)
+            contentDescription = "Logo NEVIALENS"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        if (landscape) {
+            rail.addView(logo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)))
+        } else {
+            rail.addView(logo, LinearLayout.LayoutParams(dp(42), dp(42)))
+        }
+        val menu = iconButton("☰", "Menu").apply { setOnClickListener { showMenu() } }
+        flashButton = iconButton("⚡", "Flash").apply {
+            setOnClickListener {
+                flashOn = !flashOn
+                applyFlash()
+                refreshProUi()
+                toast(if (flashOn) "Flash aktive" else "Flash dezaktive")
+            }
+        }
+        aspectButton = iconButton("▭", "Aspect ratio").apply {
+            setOnClickListener { showAspectPanel() }
+        }
+        timerButton = iconButton("◷", "Timer").apply {
+            setOnClickListener { showTimerPanel() }
+        }
+        histogramButton = iconButton("📊", "Histogram ak nivo").apply {
+            textSize = 16f
+            setOnClickListener {
+                histogramOn = !histogramOn
+                overlayView.showHistogram = histogramOn
+                overlayView.showLevel = histogramOn
+                overlayView.invalidate()
+                refreshProUi()
+                if (histogramOn) scheduleHistogram()
+            }
+        }
+        gridButton = iconButton("▦", "Grid").apply {
+            setOnClickListener {
+                gridOn = !gridOn
+                overlayView.showGrid = gridOn
+                overlayView.invalidate()
+                refreshProUi()
+            }
+        }
+        listOf(menu, flashButton, aspectButton, timerButton, histogramButton, gridButton)
+            .forEach { addRailButton(rail, it, landscape) }
+        return rail
+    }
+
+    private fun buildRightRail(landscape: Boolean): LinearLayout {
+        val rail = LinearLayout(this).apply {
+            orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+
+        wbButton = proLabel("WB\nAuto").apply { setOnClickListener { showWbPanel() } }
+        focusButton = proLabel("Focus\nAuto").apply { setOnClickListener { showFocusPanel() } }
+        meterButton = proLabel("Meter\nAuto").apply { setOnClickListener { showMeterPanel() } }
+        autoButton = proLabel("◉\nAuto").apply { setOnClickListener { showAutoPanel() } }
+        isoButton = proLabel("ISO\nAuto").apply { setOnClickListener { showIsoPanel() } }
+
+        val photoBtn = iconButton("📷", "Foto")
+        val videoModeBtn = iconButton("🎬", "Videyo")
+        val portraitBtn = iconButton("🧑", "Pòtre")
+        modeButtons = mapOf(
+            Mode.PHOTO to photoBtn,
+            Mode.VIDEO to videoModeBtn,
+            Mode.PORTRAIT to portraitBtn
+        )
+        photoBtn.setOnClickListener { setMode(Mode.PHOTO) }
+        videoModeBtn.setOnClickListener { setMode(Mode.VIDEO) }
+        portraitBtn.setOnClickListener { setMode(Mode.PORTRAIT) }
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(photoBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(videoModeBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(portraitBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        videoButton = iconButton("▶", "Videyo / anrejistre").apply {
+            setOnClickListener {
+                if (mode != Mode.VIDEO) setMode(Mode.VIDEO) else onCaptureClicked()
+            }
+        }
+        val galleryButton = iconButton("🖼", "Galri").apply {
+            textSize = 16f
+            setOnClickListener { openGallery() }
+        }
+        val switchButton = iconButton("🔄", "Chanje kamera").apply {
+            textSize = 16f
+            setOnClickListener {
+                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                    CameraSelector.LENS_FACING_FRONT
+                } else {
+                    CameraSelector.LENS_FACING_BACK
+                }
+                if (recording == null) bindCamera()
+            }
+        }
+        val settingsButton = iconButton("⚙", "Paramèt").apply {
+            setOnClickListener { showSettings() }
+        }
+        val backButton = iconButton("◁", "Retou").apply {
+            setOnClickListener { finish() }
+        }
+
+        captureButton = Button(this).apply {
+            text = "●"
+            textSize = 24f
+            setTextColor(Color.rgb(255, 193, 7))
+            contentDescription = "Pran foto / anrejistre"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.rgb(45, 38, 8))
+                setStroke(dp(5), Color.rgb(255, 193, 7))
+            }
+            setOnClickListener { onCaptureClicked() }
+        }
+        zoomLabel = TextView(this).apply {
+            text = "1×"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setOnClickListener {
+                val next = when {
+                    currentZoom < 1.9f -> 2f
+                    currentZoom < 2.9f -> 3f
+                    currentZoom < 4.9f -> 5f
+                    else -> 1f
+                }
+                setZoom(next)
+            }
+        }
+        zoomSlider = SeekBar(this).apply {
+            max = 1000
+            progress = 0
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) setZoom(1f + (maxZoom - 1f) * (progress / 1000f), fromSlider = true)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+            })
+        }
+
+        if (landscape) {
+            val labels = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+            }
+            listOf(wbButton, focusButton, meterButton, autoButton, isoButton).forEach {
+                labels.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            }
+            labels.addView(modeRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+            rail.addView(labels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            actions.addView(videoButton, LinearLayout.LayoutParams(dp(56), dp(48)))
+            val galleryRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                addView(galleryButton, LinearLayout.LayoutParams(dp(42), dp(44)))
+                addView(switchButton, LinearLayout.LayoutParams(dp(42), dp(44)))
+            }
+            actions.addView(galleryRow)
+            actions.addView(
+                captureButton,
+                LinearLayout.LayoutParams(dp(76), dp(76)).apply {
+                    topMargin = dp(4); bottomMargin = dp(4)
+                }
+            )
+            actions.addView(zoomLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(24)))
+            actions.addView(zoomSlider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(28)))
+            val bottomRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                addView(settingsButton, LinearLayout.LayoutParams(dp(42), dp(44)))
+                addView(backButton, LinearLayout.LayoutParams(dp(42), dp(44)))
+            }
+            actions.addView(bottomRow)
+            rail.addView(actions, LinearLayout.LayoutParams(dp(92), LinearLayout.LayoutParams.MATCH_PARENT))
+        } else {
+            val labels = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            listOf(wbButton, focusButton, meterButton, autoButton, isoButton).forEach {
+                labels.addView(it, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            rail.addView(labels)
+            rail.addView(modeRow)
+            val shutterRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(galleryButton, LinearLayout.LayoutParams(0, dp(52), 1f))
+                addView(switchButton, LinearLayout.LayoutParams(0, dp(52), 1f))
+                addView(videoButton, LinearLayout.LayoutParams(0, dp(52), 1f))
+                addView(captureButton, LinearLayout.LayoutParams(dp(76), dp(76)))
+                addView(zoomLabel, LinearLayout.LayoutParams(0, dp(52), 1f))
+                addView(settingsButton, LinearLayout.LayoutParams(0, dp(52), 1f))
+                addView(backButton, LinearLayout.LayoutParams(0, dp(52), 1f))
+            }
+            rail.addView(shutterRow)
+            rail.addView(zoomSlider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
+        }
+        return rail
     }
 
     private fun buildUi() {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-
-        previewView = PreviewView(this).apply {
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+        val content = LinearLayout(this).apply {
+            orientation = if (landscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
         }
-        root.addView(
+
+        val previewContainer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        previewView = PreviewView(this).apply {
+            scaleType = if (aspectIndex == 0) {
+                PreviewView.ScaleType.FILL_CENTER
+            } else {
+                PreviewView.ScaleType.FIT_CENTER
+            }
+        }
+        previewContainer.addView(
             previewView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        overlayView = CameraOverlayView(this).apply {
+            showGrid = gridOn
+            showHistogram = histogramOn
+            showLevel = histogramOn
+            isClickable = false
+            isFocusable = false
+        }
+        previewContainer.addView(
+            overlayView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
-        // Zoom ak dwèt (pinch) sou preview a.
         val pinch = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -196,146 +552,64 @@ class MainActivity : ComponentActivity() {
                 }
             }
         )
+        val tapDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (focusTapEnabled) focusAt(e.x, e.y)
+                    return true
+                }
+            }
+        )
         previewView.setOnTouchListener { _, event ->
             pinch.onTouchEvent(event)
+            if (event.pointerCount == 1) tapDetector.onTouchEvent(event)
             true
         }
 
-        // Ba anlè: non app la, rezolisyon, flash, chanje kamera, paramèt.
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.argb(120, 0, 0, 0))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-        }
-        topBar.addView(ImageView(this).apply {
-            setImageResource(R.drawable.logo)
-            contentDescription = "Logo NEVIALENS"
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }, LinearLayout.LayoutParams(dp(40), dp(40)))
-        topBar.addView(TextView(this).apply {
-            text = "NEVIALENS"
+        infoText = TextView(this).apply {
+            text = if (bindingReady) "NEVIALENS pare" else "Ap louvri kamera a…"
             setTextColor(Color.WHITE)
-            textSize = 17f
-            setPadding(0, 0, dp(8), 0)
-        })
-        val resolutionSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("Maksimòm", "4K", "1080p", "720p")
-            )
-            setBackgroundColor(Color.argb(140, 20, 20, 30))
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(
-                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
-                ) {
-                    if (position != resolutionIndex) {
-                        resolutionIndex = position
-                        if (bindingReady && recording == null) bindCamera()
-                    }
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.argb(110, 0, 0, 0))
+            setPadding(dp(8), dp(3), dp(8), dp(3))
         }
-        topBar.addView(resolutionSpinner)
-        topBar.addView(darkButton("⚡ Flash").apply {
-            setOnClickListener {
-                flashOn = !flashOn
-                applyFlash()
-                toast(if (flashOn) "Flash aktive" else "Flash dezaktive")
-            }
-        })
-        topBar.addView(darkButton("🔄 Kamera").apply {
-            setOnClickListener {
-                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                    CameraSelector.LENS_FACING_FRONT
-                } else {
-                    CameraSelector.LENS_FACING_BACK
-                }
-                if (recording == null) bindCamera()
-            }
-        })
-        topBar.addView(darkButton("⚙ Paramèt").apply {
-            setOnClickListener { showSettings() }
-        })
-        root.addView(
-            topBar,
+        previewContainer.addView(
+            infoText,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(8) }
+        )
+
+        countdownText = TextView(this).apply {
+            textSize = 72f
+            setTextColor(Color.rgb(255, 193, 7))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        previewContainer.addView(
+            countdownText,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
             )
         )
-
-        // Ba anba: mòd yo, zoom, flou (pòtre), bouton kaptir, enfòmasyon.
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(120, 0, 0, 0))
-            setPadding(dp(10), dp(8), dp(10), dp(10))
-        }
-
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        val photoBtn = darkButton("📷 Foto")
-        val videoBtn = darkButton("🎬 Videyo")
-        val portraitBtn = darkButton("🧑 Pòtre")
-        modeButtons = mapOf(
-            Mode.PHOTO to photoBtn,
-            Mode.VIDEO to videoBtn,
-            Mode.PORTRAIT to portraitBtn
-        )
-        photoBtn.setOnClickListener { setMode(Mode.PHOTO) }
-        videoBtn.setOnClickListener { setMode(Mode.VIDEO) }
-        portraitBtn.setOnClickListener { setMode(Mode.PORTRAIT) }
-        modeRow.addView(photoBtn)
-        modeRow.addView(videoBtn)
-        modeRow.addView(portraitBtn)
-        bottom.addView(modeRow)
-
-        val zoomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        zoomLabel = TextView(this).apply {
-            text = "Zoom 1.0×"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-        }
-        zoomSlider = SeekBar(this).apply {
-            max = 1000
-            progress = 0
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        val ratio = 1f + (maxZoom - 1f) * (progress / 1000f)
-                        setZoom(ratio, fromSlider = true)
-                    }
-                }
-
-                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(bar: SeekBar?) = Unit
-            })
-        }
-        zoomRow.addView(zoomLabel)
-        zoomRow.addView(
-            zoomSlider,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        bottom.addView(zoomRow)
 
         blurRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(150, 0, 0, 0))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             visibility = View.GONE
         }
         blurLabel = TextView(this).apply {
             text = "Flou fon an: $blurIntensity%"
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 12f
         }
         blurSlider = SeekBar(this).apply {
             max = 100
@@ -345,51 +619,73 @@ class MainActivity : ComponentActivity() {
                     blurIntensity = progress
                     blurLabel.text = "Flou fon an: $blurIntensity%"
                 }
-
                 override fun onStartTrackingTouch(bar: SeekBar?) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar?) = Unit
             })
         }
         blurRow.addView(blurLabel)
-        blurRow.addView(
-            blurSlider,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        bottom.addView(blurRow)
-
-        captureButton = Button(this).apply {
-            text = "● Pran foto"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.rgb(124, 58, 237))
-            setOnClickListener { onCaptureClicked() }
-        }
-        bottom.addView(
-            captureButton,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(58)
-            ).apply { topMargin = dp(6) }
-        )
-
-        infoText = TextView(this).apply {
-            text = "Ap louvri kamera a…"
-            setTextColor(Color.argb(220, 255, 255, 255))
-            textSize = 12f
-            gravity = Gravity.CENTER
-        }
-        bottom.addView(infoText)
-
-        root.addView(
-            bottom,
+        blurRow.addView(blurSlider, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        previewContainer.addView(
+            blurRow,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
-            )
+            ).apply { bottomMargin = dp(38) }
         )
+
+        controlPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.argb(225, 5, 7, 13))
+            setPadding(dp(12), dp(8), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        val panelHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        panelTitle = TextView(this).apply {
+            setTextColor(Color.rgb(255, 193, 7))
+            textSize = 15f
+        }
+        panelHeader.addView(panelTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panelHeader.addView(iconButton("✕", "Fèmen").apply {
+            setOnClickListener { controlPanel.visibility = View.GONE }
+        })
+        controlPanel.addView(panelHeader)
+        panelOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        controlPanel.addView(panelOptions)
+        previewContainer.addView(
+            controlPanel,
+            FrameLayout.LayoutParams(
+                if (landscape) dp(300) else FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                if (landscape) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(10)
+            }
+        )
+
+        val leftRail = buildLeftRail(landscape)
+        val rightRail = buildRightRail(landscape)
+        if (landscape) {
+            content.addView(leftRail, LinearLayout.LayoutParams(dp(62), LinearLayout.LayoutParams.MATCH_PARENT))
+            content.addView(previewContainer, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            content.addView(rightRail, LinearLayout.LayoutParams(dp(178), LinearLayout.LayoutParams.MATCH_PARENT))
+        } else {
+            content.addView(leftRail, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
+            content.addView(previewContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            content.addView(rightRail, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        root.addView(content, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
         setContentView(root)
         refreshModeUi()
+        refreshProUi()
+        syncZoomUi()
+        if (histogramOn) scheduleHistogram()
     }
 
     private fun setMode(newMode: Mode) {
@@ -404,16 +700,469 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshModeUi() {
+        if (!::modeButtons.isInitialized) return
         modeButtons.forEach { (m, btn) ->
+            btn.setTextColor(if (m == mode) Color.rgb(255, 193, 7) else Color.WHITE)
             btn.setBackgroundColor(
-                if (m == mode) Color.rgb(124, 58, 237) else Color.argb(140, 20, 20, 30)
+                if (m == mode) Color.argb(90, 255, 193, 7) else Color.TRANSPARENT
             )
         }
-        blurRow.visibility = if (mode == Mode.PORTRAIT) View.VISIBLE else View.GONE
-        captureButton.text = when (mode) {
-            Mode.PHOTO -> "● Pran foto"
-            Mode.PORTRAIT -> "● Pran pòtre"
-            Mode.VIDEO -> if (recording != null) "■ Kanpe videyo a" else "● Kòmanse videyo"
+        if (::blurRow.isInitialized) {
+            blurRow.visibility = if (mode == Mode.PORTRAIT) View.VISIBLE else View.GONE
+        }
+        if (::captureButton.isInitialized) {
+            captureButton.text = if (mode == Mode.VIDEO && recording != null) "■" else "●"
+            captureButton.setTextColor(
+                if (mode == Mode.VIDEO) Color.rgb(255, 82, 82) else Color.rgb(255, 193, 7)
+            )
+            captureButton.contentDescription = when (mode) {
+                Mode.PHOTO -> "Pran foto"
+                Mode.PORTRAIT -> "Pran pòtre"
+                Mode.VIDEO -> if (recording != null) "Kanpe videyo a" else "Kòmanse videyo"
+            }
+        }
+        if (::videoButton.isInitialized) {
+            videoButton.text = if (mode == Mode.VIDEO && recording != null) "■" else "▶"
+            videoButton.setTextColor(
+                if (mode == Mode.VIDEO) Color.rgb(255, 82, 82) else Color.WHITE
+            )
+        }
+    }
+
+    private fun aspectLabel(): String = when (aspectIndex) {
+        1 -> "4:3"
+        2 -> "16:9"
+        3 -> "1:1"
+        else -> "Full"
+    }
+
+    private fun meterLabel(): String = when (meterMode) {
+        1 -> "Spot"
+        2 -> "Center"
+        else -> "Auto"
+    }
+
+    private fun refreshProUi() {
+        if (::flashButton.isInitialized) {
+            flashButton.setTextColor(if (flashOn) Color.rgb(255, 193, 7) else Color.WHITE)
+        }
+        if (::aspectButton.isInitialized) {
+            aspectButton.text = when (aspectIndex) {
+                1 -> "4:3"; 2 -> "16:9"; 3 -> "1:1"; else -> "▭"
+            }
+            aspectButton.textSize = if (aspectIndex == 0) 19f else 11f
+        }
+        if (::timerButton.isInitialized) {
+            timerButton.text = if (timerSeconds == 0) "◷" else "${timerSeconds}s"
+            timerButton.textSize = if (timerSeconds == 0) 19f else 12f
+            timerButton.setTextColor(if (timerSeconds > 0) Color.rgb(255, 193, 7) else Color.WHITE)
+        }
+        if (::histogramButton.isInitialized) {
+            histogramButton.setTextColor(if (histogramOn) Color.rgb(255, 193, 7) else Color.WHITE)
+        }
+        if (::gridButton.isInitialized) {
+            gridButton.setTextColor(if (gridOn) Color.rgb(255, 193, 7) else Color.WHITE)
+        }
+        if (::wbButton.isInitialized) wbButton.text = "WB\n$wbLabel"
+        if (::focusButton.isInitialized) {
+            focusButton.text = "Focus\n${if (focusTapEnabled) "Tap" else "Auto"}"
+        }
+        if (::meterButton.isInitialized) meterButton.text = "Meter\n${meterLabel()}"
+        if (::autoButton.isInitialized) {
+            val manual = isoManual || wbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO || exposureIndex != 0
+            autoButton.text = if (manual) "◉\nManuel" else "◉\nAuto"
+            autoButton.setTextColor(if (manual) Color.rgb(255, 193, 7) else Color.WHITE)
+        }
+        if (::isoButton.isInitialized) {
+            isoButton.text = "ISO\n${if (isoManual) isoValue.toString() else "Auto"}"
+        }
+    }
+
+    private fun showPanel(title: String) {
+        panelTitle.text = title
+        panelOptions.removeAllViews()
+        controlPanel.visibility = View.VISIBLE
+    }
+
+    private fun panelButton(text: String, action: () -> Unit) {
+        panelOptions.addView(darkButton(text).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(70, 255, 255, 255))
+            setOnClickListener { action() }
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
+        ).apply { topMargin = dp(4) })
+    }
+
+    private fun panelSlider(
+        label: String,
+        min: Int,
+        max: Int,
+        value: Int,
+        onChange: (Int) -> Unit
+    ) {
+        val text = TextView(this).apply {
+            this.text = "$label: $value"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(0, dp(8), 0, 0)
+        }
+        panelOptions.addView(text)
+        panelOptions.addView(SeekBar(this).apply {
+            this.max = max(1, max - min)
+            progress = (value - min).coerceIn(0, this.max)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    val newValue = min + progress
+                    text.text = "$label: $newValue"
+                    onChange(newValue)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+            })
+        })
+    }
+
+    private fun showMenu() {
+        val items = arrayOf(
+            "📷 Foto", "🎬 Videyo", "🧑 Pòtre (photoshoot)",
+            "Rezolisyon: ${resolutionLabel()}",
+            "Netwaye foto: ${if (cleanPhoto) "Aktive" else "Dezaktive"}",
+            "🔄 Chanje kamera", "⚙ Paramèt / Mizajou"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("NEVIALENS")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> setMode(Mode.PHOTO)
+                    1 -> setMode(Mode.VIDEO)
+                    2 -> setMode(Mode.PORTRAIT)
+                    3 -> showResolutionPanel()
+                    4 -> {
+                        cleanPhoto = !cleanPhoto
+                        toast(if (cleanPhoto) "Netwaye foto aktive" else "Netwaye foto dezaktive")
+                    }
+                    5 -> {
+                        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+                            CameraSelector.LENS_FACING_FRONT
+                        } else CameraSelector.LENS_FACING_BACK
+                        if (recording == null) bindCamera()
+                    }
+                    6 -> showSettings()
+                }
+            }
+            .show()
+    }
+
+    private fun showResolutionPanel() {
+        showPanel("Rezolisyon")
+        listOf("Maksimòm", "4K", "1080p", "720p").forEachIndexed { index, label ->
+            panelButton((if (index == resolutionIndex) "● " else "○ ") + label) {
+                resolutionIndex = index
+                controlPanel.visibility = View.GONE
+                if (recording == null) bindCamera()
+            }
+        }
+    }
+
+    private fun showAspectPanel() {
+        showPanel("Aspect ratio")
+        listOf("Full", "4:3", "16:9", "1:1").forEachIndexed { index, label ->
+            panelButton((if (index == aspectIndex) "● " else "○ ") + label) {
+                aspectIndex = index
+                previewView.scaleType = if (index == 0) {
+                    PreviewView.ScaleType.FILL_CENTER
+                } else PreviewView.ScaleType.FIT_CENTER
+                refreshProUi()
+                controlPanel.visibility = View.GONE
+                if (recording == null) bindCamera()
+            }
+        }
+    }
+
+    private fun showTimerPanel() {
+        showPanel("Timer")
+        listOf(0, 3, 5, 10).forEach { seconds ->
+            panelButton((if (seconds == timerSeconds) "● " else "○ ") +
+                if (seconds == 0) "San timer" else "$seconds segonn") {
+                timerSeconds = seconds
+                refreshProUi()
+                controlPanel.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun showWbPanel() {
+        showPanel("WB — balans blan")
+        val modes = listOf(
+            "Auto" to CaptureRequest.CONTROL_AWB_MODE_AUTO,
+            "Incandescent" to CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
+            "Fluorescent" to CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+            "Daylight" to CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+            "Cloudy" to CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+            "Shade" to CaptureRequest.CONTROL_AWB_MODE_SHADE
+        )
+        modes.forEach { (label, value) ->
+            panelButton((if (value == wbMode) "● " else "○ ") + label) {
+                wbMode = value
+                wbLabel = label
+                applyManualControls()
+                refreshProUi()
+            }
+        }
+    }
+
+    private fun showFocusPanel() {
+        showPanel("Focus")
+        panelButton("◎ Fokus nan sant la kounye a") {
+            focusAt(previewView.width / 2f, previewView.height / 2f)
+        }
+        panelButton(if (focusTapEnabled) "● Tape ekran an pou fokus" else "○ Tape ekran an pou fokus") {
+            focusTapEnabled = !focusTapEnabled
+            refreshProUi()
+            showFocusPanel()
+        }
+        panelOptions.addView(TextView(this).apply {
+            text = "Tape sou sijè a nan preview a pou fokus ak mezi limyè."
+            setTextColor(Color.LTGRAY)
+            textSize = 12f
+            setPadding(0, dp(8), 0, 0)
+        })
+    }
+
+    private fun showMeterPanel() {
+        showPanel("Meter — mezi limyè")
+        listOf("Auto (focus + limyè)", "Spot (limyè sèlman)", "Center (sant la)").forEachIndexed { index, label ->
+            panelButton((if (index == meterMode) "● " else "○ ") + label) {
+                meterMode = index
+                refreshProUi()
+                if (index == 2) focusAt(previewView.width / 2f, previewView.height / 2f)
+            }
+        }
+    }
+
+    private fun showAutoPanel() {
+        showPanel("Auto / Ekspozisyon")
+        panelButton("↺ Remete tout an Auto") {
+            wbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+            wbLabel = "Auto"
+            isoManual = false
+            exposureIndex = 0
+            applyManualControls()
+            applyExposure()
+            refreshProUi()
+            showAutoPanel()
+        }
+        if (exposureMax > exposureMin) {
+            panelSlider("Ekspozisyon (EV index)", exposureMin, exposureMax, exposureIndex) {
+                exposureIndex = it
+                applyExposure()
+                refreshProUi()
+            }
+        } else {
+            panelOptions.addView(TextView(this).apply {
+                text = "Kamera sa a pa bay reglaj ekspozisyon EV."
+                setTextColor(Color.LTGRAY)
+                textSize = 12f
+            })
+        }
+    }
+
+    private fun showIsoPanel() {
+        showPanel("ISO")
+        panelButton(if (!isoManual) "● ISO Auto" else "○ ISO Auto") {
+            isoManual = false
+            applyManualControls()
+            refreshProUi()
+            showIsoPanel()
+        }
+        panelSlider("ISO manuel", isoMin, isoMax, isoValue.coerceIn(isoMin, isoMax)) {
+            isoValue = it
+            isoManual = true
+            applyManualControls()
+            refreshProUi()
+        }
+        panelOptions.addView(TextView(this).apply {
+            text = "ISO manuel depann de kamera a; ekspozisyon an rete apeprè 1/60."
+            setTextColor(Color.LTGRAY)
+            textSize = 12f
+            setPadding(0, dp(6), 0, 0)
+        })
+    }
+
+    private fun openGallery() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+            })
+        } catch (e: Exception) {
+            toast("Galri a pa ka louvri sou telefòn sa a.")
+        }
+    }
+
+    private fun focusAt(x: Float, y: Float) {
+        val cam = camera ?: return
+        if (previewView.width == 0 || previewView.height == 0) return
+        try {
+            val point = previewView.meteringPointFactory.createPoint(x, y)
+            val flags = when (meterMode) {
+                1 -> FocusMeteringAction.FLAG_AE
+                else -> FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            }
+            val action = FocusMeteringAction.Builder(point, flags)
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            cam.cameraControl.startFocusAndMetering(action)
+            overlayView.focusX = x
+            overlayView.focusY = y
+            overlayView.focusUntilMs = System.currentTimeMillis() + 1200
+            overlayView.invalidate()
+            mainHandler.postDelayed({ overlayView.invalidate() }, 1250)
+        } catch (e: Exception) {
+            toast("Fokus la pa disponib: ${e.message}")
+        }
+    }
+
+    private fun applyManualControls() {
+        val cam = camera ?: return
+        try {
+            val builder = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, wbMode)
+            if (isoManual) {
+                builder
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_MODE,
+                        CaptureRequest.CONTROL_AE_MODE_OFF
+                    )
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, isoValue)
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, 16_666_666L)
+            } else {
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_ON
+                )
+            }
+            Camera2CameraControl.from(cam.cameraControl).captureRequestOptions = builder.build()
+        } catch (e: Exception) {
+            // Gen kamera ki refize opsyon manuel yo; app la kontinye an Auto.
+        }
+    }
+
+    private fun applyExposure() {
+        val cam = camera ?: return
+        try {
+            if (cam.cameraInfo.exposureState.isExposureCompensationSupported) {
+                cam.cameraControl.setExposureCompensationIndex(
+                    exposureIndex.coerceIn(exposureMin, exposureMax)
+                )
+            }
+        } catch (e: Exception) {
+            // Ekspozisyon EV pa disponib sou kamera sa a.
+        }
+    }
+
+    private fun scheduleHistogram() {
+        mainHandler.postDelayed({
+            if (!histogramOn || !::previewView.isInitialized) return@postDelayed
+            try {
+                val bitmap = previewView.bitmap
+                if (bitmap != null) {
+                    val small = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
+                    val bins = IntArray(32)
+                    for (yy in 0 until small.height) {
+                        for (xx in 0 until small.width) {
+                            val pixel = small.getPixel(xx, yy)
+                            val luminance = (
+                                Color.red(pixel) * 0.299 +
+                                    Color.green(pixel) * 0.587 +
+                                    Color.blue(pixel) * 0.114
+                                ).roundToInt().coerceIn(0, 255)
+                            bins[luminance / 8]++
+                        }
+                    }
+                    overlayView.histogram = bins
+                    overlayView.invalidate()
+                }
+            } catch (e: Exception) {
+                // Histogram la se yon èd vizyèl; li pa dwe bloke kamera a.
+            }
+            scheduleHistogram()
+        }, 600)
+    }
+
+    private inner class CameraOverlayView(context: android.content.Context) : View(context) {
+        var showGrid = false
+        var showHistogram = false
+        var showLevel = false
+        var rollDegrees = 0f
+        var histogram: IntArray? = null
+        var focusX = -1f
+        var focusY = -1f
+        var focusUntilMs = 0L
+
+        private val linePaint = Paint().apply {
+            color = Color.argb(170, 255, 255, 255)
+            strokeWidth = 1.5f
+            style = Paint.Style.STROKE
+        }
+        private val yellowPaint = Paint().apply {
+            color = Color.rgb(255, 193, 7)
+            strokeWidth = 3f
+            style = Paint.Style.STROKE
+        }
+        private val fillPaint = Paint().apply {
+            color = Color.argb(150, 255, 193, 7)
+            style = Paint.Style.FILL
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (showGrid) {
+                for (i in 1..2) {
+                    val x = width * i / 3f
+                    val y = height * i / 3f
+                    canvas.drawLine(x, 0f, x, height.toFloat(), linePaint)
+                    canvas.drawLine(0f, y, width.toFloat(), y, linePaint)
+                }
+            }
+            if (showLevel) {
+                val cx = width / 2f
+                val cy = height / 2f
+                val length = min(width, height) * 0.28f
+                canvas.save()
+                canvas.rotate(-rollDegrees, cx, cy)
+                canvas.drawLine(cx - length, cy, cx + length, cy, yellowPaint)
+                canvas.restore()
+                canvas.drawCircle(cx, cy, dp(4).toFloat(), yellowPaint)
+            }
+            val bins = histogram
+            if (showHistogram && bins != null) {
+                val boxWidth = dp(150).toFloat()
+                val boxHeight = dp(54).toFloat()
+                val left = dp(10).toFloat()
+                val bottom = height - dp(48).toFloat()
+                val maxBin = max(1, bins.maxOrNull() ?: 1)
+                val barWidth = boxWidth / bins.size
+                for (i in bins.indices) {
+                    val barHeight = boxHeight * bins[i] / maxBin
+                    canvas.drawRect(
+                        left + i * barWidth,
+                        bottom - barHeight,
+                        left + (i + 1) * barWidth - 1f,
+                        bottom,
+                        fillPaint
+                    )
+                }
+            }
+            if (System.currentTimeMillis() < focusUntilMs && focusX >= 0f) {
+                val radius = dp(34).toFloat()
+                canvas.drawRect(
+                    focusX - radius, focusY - radius,
+                    focusX + radius, focusY + radius,
+                    yellowPaint
+                )
+            }
         }
     }
 
@@ -443,7 +1192,13 @@ class MainActivity : ComponentActivity() {
         providerFuture.addListener({
             try {
                 val provider = providerFuture.get()
-                val preview = Preview.Builder().build().also {
+                val previewBuilder = Preview.Builder()
+                when (aspectIndex) {
+                    1 -> previewBuilder.setTargetAspectRatio(AspectRatio.RATIO_4_3)
+                    2 -> previewBuilder.setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                }
+                previewView.display?.rotation?.let { previewBuilder.setTargetRotation(it) }
+                val preview = previewBuilder.build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
                 val selector = CameraSelector.Builder()
@@ -465,13 +1220,20 @@ class MainActivity : ComponentActivity() {
                             )
                         )
                         .build()
-                    videoCapture = VideoCapture.withOutput(recorder)
+                    videoCapture = VideoCapture.withOutput(recorder).also { capture ->
+                        previewView.display?.rotation?.let { capture.targetRotation = it }
+                    }
                     imageCapture = null
                     provider.bindToLifecycle(this, selector, preview, videoCapture)
                 } else {
                     val builder = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     targetSize()?.let { builder.setTargetResolution(it) }
+                    when (aspectIndex) {
+                        1 -> builder.setTargetAspectRatio(AspectRatio.RATIO_4_3)
+                        2 -> builder.setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                    }
+                    previewView.display?.rotation?.let { builder.setTargetRotation(it) }
                     imageCapture = builder.build()
                     videoCapture = null
                     provider.bindToLifecycle(this, selector, preview, imageCapture)
@@ -482,8 +1244,32 @@ class MainActivity : ComponentActivity() {
                 currentZoom = zoomState?.zoomRatio ?: 1f
                 syncZoomUi()
                 applyFlash()
+                try {
+                    val range = Camera2CameraInfo.from(camera!!.cameraInfo)
+                        .getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                    if (range != null) {
+                        isoMin = range.lower
+                        isoMax = range.upper
+                        isoValue = isoValue.coerceIn(isoMin, isoMax)
+                    }
+                } catch (e: Exception) {
+                    // Range ISO pa disponib; valè defo yo rete.
+                }
+                val exposureState = camera?.cameraInfo?.exposureState
+                if (exposureState != null && exposureState.isExposureCompensationSupported) {
+                    exposureMin = exposureState.exposureCompensationRange.lower
+                    exposureMax = exposureState.exposureCompensationRange.upper
+                    exposureIndex = exposureIndex.coerceIn(exposureMin, exposureMax)
+                } else {
+                    exposureMin = 0
+                    exposureMax = 0
+                    exposureIndex = 0
+                }
+                applyManualControls()
+                applyExposure()
+                refreshProUi()
                 infoText.text =
-                    "Rezolisyon: ${resolutionLabel()} • Zoom maksimòm: " +
+                    "Rezolisyon: ${resolutionLabel()} • ${aspectLabel()} • Zoom maksimòm: " +
                         String.format(Locale.US, "%.1f×", maxZoom) +
                         " (selon kamera telefòn nan)"
             } catch (e: Exception) {
@@ -508,13 +1294,40 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncZoomUi(fromSlider: Boolean = false) {
-        zoomLabel.text = String.format(Locale.US, "Zoom %.1f×", currentZoom)
+        zoomLabel.text = if (currentZoom <= 1.05f) "1×" else
+            String.format(Locale.US, "%.1f×", currentZoom)
         if (!fromSlider && maxZoom > 1f) {
             zoomSlider.progress = (((currentZoom - 1f) / (maxZoom - 1f)) * 1000).roundToInt()
         }
     }
 
     private fun onCaptureClicked() {
+        if (countdownRunning) return
+        if (timerSeconds > 0 && recording == null) {
+            countdownRunning = true
+            var remaining = timerSeconds
+            countdownText.visibility = View.VISIBLE
+            countdownText.text = remaining.toString()
+            val tick = object : Runnable {
+                override fun run() {
+                    remaining--
+                    if (remaining > 0) {
+                        countdownText.text = remaining.toString()
+                        mainHandler.postDelayed(this, 1000)
+                    } else {
+                        countdownText.visibility = View.GONE
+                        countdownRunning = false
+                        performCapture()
+                    }
+                }
+            }
+            mainHandler.postDelayed(tick, 1000)
+        } else {
+            performCapture()
+        }
+    }
+
+    private fun performCapture() {
         when (mode) {
             Mode.PHOTO, Mode.PORTRAIT -> takePhoto()
             Mode.VIDEO -> if (recording != null) stopVideo() else startVideo()
@@ -538,7 +1351,7 @@ class MainActivity : ComponentActivity() {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                     ioExecutor.execute {
                         try {
-                            var bitmap = loadBitmapUpright(tempFile)
+                            var bitmap = cropToAspect(loadBitmapUpright(tempFile))
                             if (mode == Mode.PORTRAIT) {
                                 bitmap = applyPortraitBlur(bitmap, blurIntensity)
                             }
@@ -575,6 +1388,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
         )
+    }
+
+    private fun cropToAspect(original: Bitmap): Bitmap {
+        val targetRatio = when (aspectIndex) {
+            1 -> if (original.width >= original.height) 4f / 3f else 3f / 4f
+            2 -> if (original.width >= original.height) 16f / 9f else 9f / 16f
+            3 -> 1f
+            else -> return original
+        }
+        val currentRatio = original.width.toFloat() / original.height.toFloat()
+        if (kotlin.math.abs(currentRatio - targetRatio) < 0.01f) return original
+        return if (currentRatio > targetRatio) {
+            val newWidth = (original.height * targetRatio).roundToInt().coerceAtLeast(1)
+            Bitmap.createBitmap(
+                original, (original.width - newWidth) / 2, 0, newWidth, original.height
+            )
+        } else {
+            val newHeight = (original.width / targetRatio).roundToInt().coerceAtLeast(1)
+            Bitmap.createBitmap(
+                original, 0, (original.height - newHeight) / 2, original.width, newHeight
+            )
+        }
     }
 
     private fun loadBitmapUpright(file: File): Bitmap {
@@ -853,6 +1688,10 @@ class MainActivity : ComponentActivity() {
                 "kalite telefòn nan bay."
             setPadding(0, dp(14), 0, dp(10))
         })
+        layout.addView(Button(this).apply {
+            text = "Rezolisyon: ${resolutionLabel()}"
+            setOnClickListener { showResolutionPanel() }
+        })
         val updateButton = Button(this).apply {
             text = "🔄 Verifye mizajou"
             setOnClickListener { checkForUpdate() }
@@ -958,7 +1797,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val APP_VERSION = "1.0.1"
+        private const val APP_VERSION = "1.0.2"
         private const val REQUEST_PERMISSIONS = 1001
         private const val UPDATE_API_URL =
             "https://api.github.com/repos/noelerick7/nevialens-app/releases/latest"
