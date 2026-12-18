@@ -1,6 +1,8 @@
 # NEVIALENS 📷
 
-App kamera Android an kreyòl, vèsyon 1.0.0.
+![Logo NEVIALENS](assets/logo.png)
+
+App kamera Android an kreyòl, vèsyon 1.0.1.
 
 ## Sa l fè
 
@@ -34,9 +36,9 @@ App kamera Android an kreyòl, vèsyon 1.0.0.
 ## Bati APK a
 
 GitHub Actions: workflow **Build NEVIALENS APK** (`.github/workflows/build-apk.yml`)
-bati yon APK debug epi pibliye release **v1.0.0** ak fichye `Nevialens.apk`.
+bati yon APK debug epi pibliye release **v1.0.1** ak fichye `Nevialens.apk`.
 
-⚠️ Vèsyon 1.0.0 la se yon APK **debug** pou premye enstalasyon ak tès.
+⚠️ Vèsyon 1.0.1 la se yon APK **debug** pou premye enstalasyon ak tès.
 Anvan distribisyon piblik ak mizajou regilye, fòk yon kle siyati release
 konsistan (keystore lokal nan `signing/`, ki pa janm monte sou GitHub,
 ak sekrè GitHub Actions pou workflow a) pou chak nouvo vèsyon ka enstale
