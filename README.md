@@ -2,7 +2,7 @@
 
 ![Logo NEVIALENS](assets/logo.png)
 
-App kamera Android an kreyòl, vèsyon 1.0.1.
+App kamera Android an kreyòl, vèsyon 1.0.2.
 
 ## Sa l fè
 
@@ -18,6 +18,15 @@ App kamera Android an kreyòl, vèsyon 1.0.1.
 - **Netwaye foto a**: opsyon nan Paramèt ki amelyore kontras, koulè ak
   netete pandan w ap pran foto a.
 - **Flash**, **kamera devan/dèyè**.
+- **Entèfas pwofesyonèl tankou foto referans la**: an landscape, preview a
+  nan mitan, ray ikòn agoch (menu, flash, aspect, timer, histogram/nivo,
+  grid), ray adwat ak **WB / Focus / Meter / Auto / ISO**, gwo bouton
+  jòn pou pran foto, videyo, galri, zoom **1×**, paramèt ak retou.
+  An portrait, ray yo pase anlè/anba san yo pa anpile sou preview a.
+- **Kontwòl pro**: balans blan (WB), fokus lè w tape ekran an, mezi
+  limyè (Meter Auto/Spot/Center), ISO manuel ak curseur si kamera a
+  pèmèt li, ekspozisyon EV, grid, timer 3/5/10 segonn, aspect
+  Full/4:3/16:9/1:1, histogram ak liy nivo.
 - **San entènèt**: tout bagay mache offline. Entènèt sèvi **sèlman** pou
   bouton **🔄 Verifye mizajou** nan **⚙ Paramèt**, ki tcheke dènye vèsyon
   an sou GitHub (`noelerick7/nevialens-app`), telechaje `Nevialens.apk`
@@ -36,9 +45,9 @@ App kamera Android an kreyòl, vèsyon 1.0.1.
 ## Bati APK a
 
 GitHub Actions: workflow **Build NEVIALENS APK** (`.github/workflows/build-apk.yml`)
-bati yon APK debug epi pibliye release **v1.0.1** ak fichye `Nevialens.apk`.
+bati yon APK debug epi pibliye release **v1.0.2** ak fichye `Nevialens.apk`.
 
-⚠️ Vèsyon 1.0.1 la se yon APK **debug** pou premye enstalasyon ak tès.
+⚠️ Vèsyon 1.0.2 la se yon APK **debug** pou premye enstalasyon ak tès.
 Anvan distribisyon piblik ak mizajou regilye, fòk yon kle siyati release
 konsistan (keystore lokal nan `signing/`, ki pa janm monte sou GitHub,
 ak sekrè GitHub Actions pou workflow a) pou chak nouvo vèsyon ka enstale
