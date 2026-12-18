@@ -30,11 +30,11 @@ jobs:
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk Nevialens.apk
 
-      - name: Publish release v1.0.0
+      - name: Publish release v1.0.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.0.0 Nevialens.apk \
-            --title "NEVIALENS 1.0.0" \
-            --notes "NEVIALENS v1.0.0 — kamera foto/videyo, mòd pòtre ak flou reglabl, san entènèt (mizajou sèlman bezwen entènèt)." \
-            || gh release upload v1.0.0 Nevialens.apk --clobber
+          gh release create v1.0.1 Nevialens.apk \
+            --title "NEVIALENS 1.0.1" \
+            --notes "NEVIALENS v1.0.1 — logo ofisyèl,  kamera foto/videyo, mòd pòtre ak flou reglabl, san entènèt (mizajou sèlman bezwen entènèt)." \
+            || gh release upload v1.0.1 Nevialens.apk --clobber
