@@ -32,6 +32,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Spinner
@@ -76,7 +77,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * NEVIALENS v1.0.0 — kamera Android an kreyòl.
+ * NEVIALENS v1.0.1 — kamera Android an kreyòl.
  *
  * Sa app la fè san entènèt: foto, videyo, zoom, mòd pòtre (moun nan klè,
  * fon an flou ak reglaj entansite), netwaye foto. Entènèt sèvi sèlman
@@ -131,7 +132,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
-        permissions: Array<out String>,
+        permissions: Array<String>,
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -207,6 +208,11 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(Color.argb(120, 0, 0, 0))
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
+        topBar.addView(ImageView(this).apply {
+            setImageResource(R.drawable.logo)
+            contentDescription = "Logo NEVIALENS"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, LinearLayout.LayoutParams(dp(40), dp(40)))
         topBar.addView(TextView(this).apply {
             text = "NEVIALENS"
             setTextColor(Color.WHITE)
@@ -438,7 +444,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val provider = providerFuture.get()
                 val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
+                    it.setSurfaceProvider(previewView.surfaceProvider)
                 }
                 val selector = CameraSelector.Builder()
                     .requireLensFacing(lensFacing)
@@ -952,7 +958,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val APP_VERSION = "1.0.0"
+        private const val APP_VERSION = "1.0.1"
         private const val REQUEST_PERMISSIONS = 1001
         private const val UPDATE_API_URL =
             "https://api.github.com/repos/noelerick7/nevialens-app/releases/latest"
